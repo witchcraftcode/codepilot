@@ -202,7 +202,7 @@ class Settings(BaseSettings):
         alias="EMBEDDING_PROVIDER",
     )
     embedding_model: str = Field(default="gemini-embedding-001", alias="EMBEDDING_MODEL")
-    embedding_batch_size: int = Field(default=64, alias="EMBEDDING_BATCH_SIZE")
+    embedding_batch_size: int = Field(default=8, alias="EMBEDDING_BATCH_SIZE")
     embedding_max_retries: int = Field(default=3, alias="EMBEDDING_MAX_RETRIES")
     embedding_backoff_base: float = Field(default=0.5, alias="EMBEDDING_BACKOFF_BASE")
     repository_index_batch_size: int = Field(default=25, alias="REPOSITORY_INDEX_BATCH_SIZE")

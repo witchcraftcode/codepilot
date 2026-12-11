@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from git import Repo
 
+from app.services.embedding_client import GeminiRateLimitError
 from app.services.embedding_service import EmbeddingService
 from parsers.chunker import CodeChunk
 
@@ -165,6 +166,23 @@ async def test_with_retries_retries_transient_failures(monkeypatch):
 
     assert result == "ok"
     assert attempts["count"] == 3
+
+
+@pytest.mark.asyncio
+async def test_with_retries_does_not_replay_exhausted_gemini_quota_failure(monkeypatch):
+    service = EmbeddingService(FakeDB())
+    service.settings.embedding_max_retries = 3
+    calls = 0
+
+    async def quota_exhausted():
+        nonlocal calls
+        calls += 1
+        raise GeminiRateLimitError("Gemini embedding rate limit persisted after 4 attempts")
+
+    with pytest.raises(GeminiRateLimitError, match="rate limit persisted"):
+        await service._with_retries("embedding", quota_exhausted)
+
+    assert calls == 1
 
 
 @pytest.mark.asyncio
