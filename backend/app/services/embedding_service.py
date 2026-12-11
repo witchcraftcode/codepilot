@@ -7,8 +7,8 @@ import logging
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from uuid import UUID
 from pathlib import Path
+from uuid import UUID
 
 from git import Repo
 from sqlalchemy import delete, func, select
@@ -18,6 +18,7 @@ from app.config import get_settings
 from app.models.embedding import EmbeddingRecord
 from app.models.repository import Repository
 from app.models.repository_file_hash import RepositoryFileHash
+from app.services.embedding_client import GeminiRateLimitError
 from parsers.chunker import CodeChunk, CodeChunker
 from parsers.language_utils import detect_language, should_ignore_path
 from parsers.repository_loader import RepositoryLoader
@@ -322,6 +323,15 @@ class EmbeddingService:
                 if inspect.isawaitable(result):
                     return await result
                 return result
+            except GeminiRateLimitError:
+                # The embedding client has already exhausted its bounded,
+                # Retry-After-aware budget. Replaying the whole index operation
+                # here would multiply quota retries and Qdrant side effects.
+                logger.error(
+                    "repository.index.gemini_rate_limit_exhausted",
+                    extra={"operation": operation},
+                )
+                raise
             except Exception:
                 if attempt >= max_attempts:
                     logger.exception(
