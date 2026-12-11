@@ -13,19 +13,31 @@ Set these variables on the Render backend service. Values for credentials must b
 | `DATABASE_CONNECT_TIMEOUT_SECONDS` | Asyncpg connect and SQLAlchemy pool checkout bound, default `20`, valid range `1`–`60` seconds |
 | `REDIS_URL` | Reachable Redis URL |
 | `QDRANT_URL` | Reachable Qdrant HTTPS endpoint |
+| `QDRANT_COLLECTION` | Explicit collection for the current application phase; confirm the actual deployed legacy collection before migration, then switch to `codepilot_gemini_3072` only after migration validation |
 | `GITHUB_CLIENT_ID` | GitHub OAuth application client ID |
 | `GITHUB_CLIENT_SECRET` | GitHub OAuth application secret |
 | `GITHUB_REDIRECT_URI` | `https://codepilot-j8ex.onrender.com/api/v1/auth/callback` (must match GitHub OAuth app settings) |
-| `LLM_PROVIDER` | Provider name: `openai`, `anthropic`, `gemini`, `deepseek`, or `ollama` |
-| `LLM_MODEL` | Model identifier supported by the selected provider |
-| `EMBEDDING_PROVIDER` | `openai`, `bge`, `nomic`, or `voyage` |
-| `EMBEDDING_MODEL` | Model identifier supported by the selected embedding provider |
-| `VECTOR_DIMENSION` | Must match the selected embedding model and the existing Qdrant collection |
+| `LLM_PROVIDER` | `gemini` |
+| `LLM_MODEL` | `gemini-3.5-flash-lite` |
+| `EMBEDDING_PROVIDER` | `gemini` |
+| `EMBEDDING_MODEL` | `gemini-embedding-001` |
+| `VECTOR_DIMENSION` | `3072`; must match the Gemini target collection |
+| `GOOGLE_API_KEY` | Required by Gemini LLM and embedding calls; keep in Render's secret store |
 | `CORS_ORIGINS` | JSON/list of trusted frontend origins |
 
-Provider credentials are conditional: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GOOGLE_API_KEY`, or `DEEPSEEK_API_KEY` for the matching `LLM_PROVIDER`; `OPENAI_API_KEY` or `VOYAGE_API_KEY` for the matching embedding provider. For an API deployment without paid OpenAI calls, use `LLM_PROVIDER=ollama`, `LLM_MODEL=llama3.3` (or a model available on your service), `OLLAMA_BASE_URL=https://<reachable-ollama-service>`, `EMBEDDING_PROVIDER=bge`, `EMBEDDING_MODEL=BAAI/bge-m3`, and `VECTOR_DIMENSION=1024`. The Ollama URL must be reachable from Render. BGE downloads its model at runtime and is not verified for Render's memory, disk, or network limits. Provision a Qdrant collection with the same 1024 dimension before indexing; an existing collection with another dimension will fail explicitly. No live provider configuration was tested in this audit.
+The supported runtime profile is Gemini only. Do not set OpenAI, Anthropic, Ollama, BGE, Nomic, or Voyage provider values; configuration validation rejects them. The local `.env.example` Qdrant collection value is only for a fresh local setup and is not evidence of the deployed collection name or dimension. No production collection name or legacy vector dimension is assumed here.
 
-Useful optional variables include `HEALTH_CHECK_TIMEOUT_SECONDS` (default `2`, used for readiness checks) and `STARTUP_DEPENDENCY_TIMEOUT_SECONDS` (default `10`, bounded from 1 to 60 seconds for Redis and Qdrant startup checks), `QDRANT_API_KEY`, `CACHE_TTL_SECONDS`, `DATABASE_ECHO` (keep false), `LOG_LEVEL`, `LANGSMITH_API_KEY`, `LANGSMITH_TRACING`, `LANGSMITH_PROJECT`, `OTEL_EXPORTER_ENDPOINT`, and `OTEL_SERVICE_NAME`. Qdrant startup uses its async client with a finite request timeout and checks only the configured `QDRANT_COLLECTION`. PostgreSQL startup gets a separate budget of `DATABASE_CONNECT_TIMEOUT_SECONDS + 5` seconds, and the asyncpg driver and SQLAlchemy pool have finite connect/checkout limits. PostgreSQL errors are logged by dependency and exception class only; connection strings are not logged. Render supplies `PORT`; the Docker command uses it.
+Useful optional variables include `HEALTH_CHECK_TIMEOUT_SECONDS` (default `2`), `STARTUP_DEPENDENCY_TIMEOUT_SECONDS` (default `10`), `QDRANT_API_KEY`, `CACHE_TTL_SECONDS`, `DATABASE_ECHO`, `LOG_LEVEL`, `LANGSMITH_API_KEY`, `LANGSMITH_TRACING`, `LANGSMITH_PROJECT`, `OTEL_EXPORTER_ENDPOINT`, and `OTEL_SERVICE_NAME`. Qdrant startup checks connectivity with a finite request timeout and does not require the configured collection to exist. PostgreSQL startup gets a separate budget of `DATABASE_CONNECT_TIMEOUT_SECONDS + 5` seconds. Render supplies `PORT`; the Docker command uses it.
+
+## Gemini embedding migration and cutover
+
+The migration service always writes to `codepilot_gemini_3072` with `gemini-embedding-001` at dimension 3072. It does not infer or read the legacy profile from repository defaults. Before running the migration CLI, independently confirm the deployed legacy collection name and set both `GEMINI_MIGRATION_LEGACY_COLLECTION` and `QDRANT_COLLECTION` to that exact same value for the migration process. The CLI rejects a missing value, a mismatch, or `codepilot_gemini_3072` as the legacy runtime collection. The legacy collection name is intentionally not documented here because Render's deployed value has not been verified.
+
+Keep the currently deployed legacy application and its confirmed provider, model, dimension, and collection configuration running as a compatible profile during backfill, reconciliation, and validation. Run the Gemini migration CLI as a separate process with Gemini credentials and the independently confirmed legacy collection supplied only for its collision guard; its writes remain fixed to `codepilot_gemini_3072`. Do not deploy this Gemini-only application configuration pointed at the legacy collection, because the legacy vector dimension and embedding model have not been confirmed. After validation and retrieval-quality approval, switch the application provider, model, dimension, and collection together to the validated Gemini profile and `codepilot_gemini_3072`. Do not copy the local `.env.example` collection value into Render before validation.
+
+## Rollback after cutover
+
+Legacy catch-up is disabled. If rollback is needed after the application has written to the Gemini collection, first pause indexing and other Qdrant writes and drain in-flight work. Record the source revision and reconcile additions, modifications, and deletions made since cutover into the legacy collection using the independently confirmed legacy provider, model, dimension, and collection. Verify that reconciliation and retrieval before restoring the last known-good application build and its matching legacy profile. Do not switch back to the old collection while it is stale; if the legacy profile cannot be confirmed or the changed files cannot be reconciled, keep writes paused and do not perform the rollback switch. No automatic legacy catch-up path is enabled by this migration.
 
 For Neon, use the dashboard's connection string and preferably select its pooled endpoint for this multi-connection web service. Both direct and pooled endpoint URLs are accepted; the topology currently configured on Render has not been inspected. Neon connection strings use TLS; common `sslmode=require` query parameters are translated to asyncpg's `ssl=require`, and Neon hostnames without an explicit TLS parameter are upgraded to `ssl=require`. Current asyncpg does not implement SCRAM channel binding, so a `channel_binding` parameter included in Neon URLs is removed during normalization; TLS remains required. If channel binding is a deployment requirement, use a driver that supports it. Do not choose direct versus pooled based only on this code: confirm the configured endpoint in Render/Neon and account for the app's per-process SQLAlchemy pool (`pool_size=10`, `max_overflow=20`) against direct endpoint connection limits. See [Neon connection pooling](https://neon.com/docs/connect/connection-pooling) and [Neon connection strings](https://neon.com/docs/connect/connect-from-any-app).
 

@@ -8,6 +8,7 @@ from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class LLMProvider(str, Enum):
+    # Keep legacy members so imports remain compatible; Settings rejects them.
     OPENAI = "openai"
     ANTHROPIC = "anthropic"
     GEMINI = "gemini"
@@ -16,10 +17,12 @@ class LLMProvider(str, Enum):
 
 
 class EmbeddingProvider(str, Enum):
+    # Keep legacy members so imports remain compatible; Settings rejects them.
     OPENAI = "openai"
     BGE = "bge"
     NOMIC = "nomic"
     VOYAGE = "voyage"
+    GEMINI = "gemini"
 
 class Settings(BaseSettings):
     # App
@@ -140,7 +143,12 @@ class Settings(BaseSettings):
     )
     
     model_config = SettingsConfigDict(
-        env_file=Path(__file__).resolve().parents[1] / ".env",
+        # Keep backend/.env as a fallback; the README/Compose root .env is
+        # canonical and wins when both exist. Process environment wins both.
+        env_file=(
+            Path(__file__).resolve().parents[1] / ".env",
+            Path(__file__).resolve().parents[2] / ".env",
+        ),
         extra="ignore",
         populate_by_name=True,
         hide_input_in_errors=True,
@@ -168,14 +176,17 @@ class Settings(BaseSettings):
         default="",
         alias="QDRANT_API_KEY",
     )
-    qdrant_collection: str = Field(default="codepilot_chunks", alias="QDRANT_COLLECTION")
+    qdrant_collection: str = Field(
+        default="codepilot_gemini_runtime_3072",
+        alias="QDRANT_COLLECTION",
+    )
 
     # LLM
     llm_provider: LLMProvider = Field(
-        default=LLMProvider.OPENAI,
+        default=LLMProvider.GEMINI,
         alias="LLM_PROVIDER",
     )
-    llm_model: str = Field(default="gpt-4.1", alias="LLM_MODEL")
+    llm_model: str = Field(default="gemini-3.5-flash-lite", alias="LLM_MODEL")
     llm_temperature: float = Field(default=0.2, alias="LLM_TEMPERATURE")
     llm_max_tokens: int = Field(default=4096, alias="LLM_MAX_TOKENS")
 
@@ -187,15 +198,15 @@ class Settings(BaseSettings):
 
     # Embeddings
     embedding_provider: EmbeddingProvider = Field(
-        default=EmbeddingProvider.OPENAI,
+        default=EmbeddingProvider.GEMINI,
         alias="EMBEDDING_PROVIDER",
     )
-    embedding_model: str = Field(default="text-embedding-3-small", alias="EMBEDDING_MODEL")
+    embedding_model: str = Field(default="gemini-embedding-001", alias="EMBEDDING_MODEL")
     embedding_batch_size: int = Field(default=64, alias="EMBEDDING_BATCH_SIZE")
     embedding_max_retries: int = Field(default=3, alias="EMBEDDING_MAX_RETRIES")
     embedding_backoff_base: float = Field(default=0.5, alias="EMBEDDING_BACKOFF_BASE")
     repository_index_batch_size: int = Field(default=25, alias="REPOSITORY_INDEX_BATCH_SIZE")
-    vector_dimension: int = Field(default=1536, alias="VECTOR_DIMENSION")
+    vector_dimension: int = Field(default=3072, alias="VECTOR_DIMENSION")
     voyage_api_key: str = Field(default="", alias="VOYAGE_API_KEY")
 
     # Repository indexing
@@ -222,71 +233,54 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_production_configuration(self) -> "Settings":
-        if self.app_env != "production":
-            return self
+        errors = []
+        if self.app_env == "production":
+            qdrant_collection = self.qdrant_collection.strip()
+            if qdrant_collection != self.qdrant_collection:
+                self.qdrant_collection = qdrant_collection
+            if self.debug:
+                errors.append("DEBUG must be false when APP_ENV=production")
+            if (
+                len(self.jwt_secret) < 32
+                or self.jwt_secret == "codepilot-dev-secret"
+                or self.jwt_secret.lower() in {"changeme", "change-me", "secret"}
+            ):
+                errors.append("JWT_SECRET must be a unique secret of at least 32 characters")
 
-        if self.debug:
-            raise ValueError("DEBUG must be false when APP_ENV=production")
-        if (
-            len(self.jwt_secret) < 32
-            or self.jwt_secret == "codepilot-dev-secret"
-            or self.jwt_secret.lower() in {"changeme", "change-me", "secret"}
-        ):
-            raise ValueError("JWT_SECRET must be a unique secret of at least 32 characters")
+            for env_name, configured_url in (
+                ("DATABASE_URL", self.database_url),
+                ("REDIS_URL", self.redis_url),
+                ("QDRANT_URL", self.qdrant_url),
+            ):
+                host = urlsplit(configured_url).hostname
+                if not host or host.casefold() in {"localhost", "127.0.0.1", "::1"}:
+                    errors.append(f"{env_name} must point to a configured production service")
+            if "qdrant_collection" not in self.model_fields_set or not qdrant_collection:
+                errors.append(
+                    "QDRANT_COLLECTION must be explicitly configured and non-empty in production"
+                )
 
-        for env_name, configured_url in (
-            ("DATABASE_URL", self.database_url),
-            ("REDIS_URL", self.redis_url),
-            ("QDRANT_URL", self.qdrant_url),
-        ):
-            host = urlsplit(configured_url).hostname
-            if not host or host.casefold() in {"localhost", "127.0.0.1", "::1"}:
-                raise ValueError(f"{env_name} must point to a configured production service")
+            if not self.github_client_id or not self.github_client_secret:
+                errors.append("GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET are required in production")
+            if urlsplit(self.github_redirect_uri).scheme != "https":
+                errors.append("GITHUB_REDIRECT_URI must use HTTPS in production")
+            if not self.google_api_key:
+                errors.append("GOOGLE_API_KEY is required for Gemini in production")
 
-        if not self.github_client_id or not self.github_client_secret:
-            raise ValueError("GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET are required in production")
-        if urlsplit(self.github_redirect_uri).scheme != "https":
-            raise ValueError("GITHUB_REDIRECT_URI must use HTTPS in production")
-
-        provider_credentials = {
-            LLMProvider.OPENAI: ("OPENAI_API_KEY", self.openai_api_key),
-            LLMProvider.ANTHROPIC: ("ANTHROPIC_API_KEY", self.anthropic_api_key),
-            LLMProvider.GEMINI: ("GOOGLE_API_KEY", self.google_api_key),
-            LLMProvider.DEEPSEEK: ("DEEPSEEK_API_KEY", self.deepseek_api_key),
-        }
-        if self.llm_provider in provider_credentials:
-            name, value = provider_credentials[self.llm_provider]
-            if not value:
-                raise ValueError(f"{name} is required for the configured LLM_PROVIDER")
-        elif self.llm_provider == LLMProvider.OLLAMA:
-            host = urlsplit(self.ollama_base_url).hostname
-            if not host or host.casefold() in {"localhost", "127.0.0.1", "::1"}:
-                raise ValueError("OLLAMA_BASE_URL must point to a reachable production service")
-
-        if self.embedding_provider == EmbeddingProvider.OPENAI and not self.openai_api_key:
-            raise ValueError("OPENAI_API_KEY is required for the configured EMBEDDING_PROVIDER")
-        if self.embedding_provider == EmbeddingProvider.VOYAGE and not self.voyage_api_key:
-            raise ValueError("VOYAGE_API_KEY is required for the configured EMBEDDING_PROVIDER")
-
-        supported_embedding_models = {
-            (EmbeddingProvider.BGE, "BAAI/bge-m3"): 1024,
-            (EmbeddingProvider.NOMIC, "nomic-ai/nomic-embed-text-v1.5"): 768,
-            (EmbeddingProvider.OPENAI, "text-embedding-3-small"): 1536,
-            (EmbeddingProvider.OPENAI, "text-embedding-3-large"): 3072,
-            (EmbeddingProvider.OPENAI, "text-embedding-ada-002"): 1536,
-            (EmbeddingProvider.VOYAGE, "voyage-code-2"): 1536,
-        }
-        expected_dimension = supported_embedding_models.get(
-            (self.embedding_provider, self.embedding_model)
-        )
-        if expected_dimension is None:
-            raise ValueError(
-                "Unsupported embedding provider/model combination; use a supported model with a known vector dimension"
-            )
-        if self.vector_dimension != expected_dimension:
-            raise ValueError(
-                f"VECTOR_DIMENSION must be {expected_dimension} for the configured EMBEDDING_PROVIDER/model"
-            )
+        # Provider checks run after service/security checks and are accumulated,
+        # so one invalid setting never hides another production configuration error.
+        if self.llm_provider != LLMProvider.GEMINI:
+            errors.append("Unsupported LLM_PROVIDER; only gemini is supported")
+        if self.llm_model != "gemini-3.5-flash-lite":
+            errors.append("Unsupported LLM_MODEL; only gemini-3.5-flash-lite is supported")
+        if self.embedding_provider != EmbeddingProvider.GEMINI:
+            errors.append("Unsupported EMBEDDING_PROVIDER; only gemini is supported")
+        if self.embedding_model != "gemini-embedding-001":
+            errors.append("Unsupported embedding model; EMBEDDING_MODEL must be gemini-embedding-001")
+        if self.vector_dimension != 3072:
+            errors.append("VECTOR_DIMENSION must be 3072 for gemini-embedding-001")
+        if errors:
+            raise ValueError("; ".join(errors))
 
         return self
 

@@ -15,14 +15,15 @@ class FakeAsyncQdrantClient:
     def __init__(self, **kwargs):
         self.kwargs = kwargs
         self.collection_names = []
+        self.get_collections_calls = 0
         self.close_calls = 0
-        self.get_collection_impl = type(self).default_impl
+        self.get_collections_impl = type(self).default_impl
 
-    async def get_collection(self, collection_name):
-        self.collection_names.append(collection_name)
-        if self.get_collection_impl:
-            return await self.get_collection_impl()
-        return {"status": "ok"}
+    async def get_collections(self):
+        self.get_collections_calls += 1
+        if self.get_collections_impl:
+            return await self.get_collections_impl()
+        return {"collections": []}
 
     async def close(self):
         self.close_calls += 1
@@ -61,7 +62,7 @@ def test_startup_dependency_timeout_is_configurable_and_bounded():
 
 
 @pytest.mark.asyncio
-async def test_qdrant_fast_success_uses_configured_async_client_and_collection(fake_qdrant):
+async def test_qdrant_fast_success_uses_configured_async_client_without_collection_lookup(fake_qdrant):
     await startup.check_qdrant_connection()
     client = fake_qdrant[0]
     assert client.kwargs == {
@@ -70,7 +71,8 @@ async def test_qdrant_fast_success_uses_configured_async_client_and_collection(f
         "timeout": 10,
         "check_compatibility": False,
     }
-    assert client.collection_names == ["codepilot_chunks"]
+    assert client.get_collections_calls == 1
+    assert client.collection_names == []
     assert client.close_calls == 1
 
 
