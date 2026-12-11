@@ -21,21 +21,35 @@ def test_embed_batch_with_cache_and_provider(monkeypatch):
         # patch internal embeddings to our dummy
         client._embeddings = DummyEmb(dim=3)
         client.settings.vector_dimension = 3
+        cache_namespace = (
+            f"{client.settings.embedding_provider.value}:"
+            f"{client.settings.embedding_model}:"
+            f"{client.settings.vector_dimension}"
+        )
 
         # patch cache_service to simulate cache hit for first item and miss for others
         called_get = {}
 
         import hashlib
 
-        cached_hash = hashlib.sha256("cached-abc".encode()).hexdigest()
+        cached_key = f"emb:{cache_namespace}:{hashlib.sha256('cached-abc'.encode()).hexdigest()}"
 
         async def fake_get(key):
-            if key == f"emb:{cached_hash}":
+            if key == cached_key:
                 return [1.0, 2.0, 3.0]
             return None
 
         async def fake_set(key, value):
             called_get[key] = value
+
+        provider_calls = []
+        original_call_provider = client._call_provider
+
+        async def tracked_call_provider(texts):
+            provider_calls.extend(texts)
+            return await original_call_provider(texts)
+
+        monkeypatch.setattr(client, "_call_provider", tracked_call_provider)
 
         from app.services.cache import cache_service as _cache
         monkeypatch.setattr(_cache, "get_embedding_cache", fake_get)
@@ -49,10 +63,16 @@ def test_embed_batch_with_cache_and_provider(monkeypatch):
         embeddings = await client.embed_batch(texts)
 
         assert len(embeddings) == 3
+        assert all(len(vector) == 3 for vector in embeddings)
         # first one came from cache
         assert embeddings[0] == [1.0, 2.0, 3.0]
         # others come from provider and subsequently cached
-        assert any(k.startswith("emb:") for k in called_get.keys())
+        assert provider_calls == ["one", "two"]
+        expected_cached_keys = {
+            f"emb:{cache_namespace}:{hashlib.sha256(text.encode()).hexdigest()}"
+            for text in ("one", "two")
+        }
+        assert set(called_get) == expected_cached_keys
 
     asyncio.run(_run())
 

@@ -56,7 +56,12 @@ class EmbeddingClient:
 
         # First, compute hashes and consult cache
         hashes = [_content_hash(t) for t in texts]
-        cache_keys = [f"emb:{h}" for h in hashes]
+        cache_namespace = (
+            f"{self.settings.embedding_provider.value}:"
+            f"{self.settings.embedding_model}:"
+            f"{self.settings.vector_dimension}"
+        )
+        cache_keys = [f"emb:{cache_namespace}:{h}" for h in hashes]
         with trace_span("embedding.cache_lookup", count=len(texts)):
             cached_tasks = [cache_service.get_embedding_cache(key) for key in cache_keys]
             cached_results = await asyncio.gather(*cached_tasks)

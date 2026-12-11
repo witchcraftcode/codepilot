@@ -29,9 +29,9 @@ User → GitHub URL → Clone & Parse → AST Chunking → Embeddings → Qdrant
 |-------|-----------|
 | Backend | FastAPI, Python, Asyncio |
 | AI Orchestration | **LangGraph** (primary), LangChain (utilities) |
-| LLM | Configurable: OpenAI, Anthropic, Gemini, DeepSeek, Ollama |
+| LLM | Gemini (`gemini-3.5-flash-lite`) |
 | Vector DB | Qdrant |
-| Embeddings | OpenAI, BGE-M3, Nomic, Voyage |
+| Embeddings | Gemini (`gemini-embedding-001`, 3072 dimensions) |
 | Database | PostgreSQL |
 | Cache | Redis |
 | Frontend | Next.js, Tailwind CSS, Shadcn UI |
@@ -45,14 +45,15 @@ User → GitHub URL → Clone & Parse → AST Chunking → Embeddings → Qdrant
 ### Prerequisites
 
 - Docker & Docker Compose
-- OpenAI API key (or other LLM provider)
+- Google API key for Gemini generation and embeddings
 - GitHub OAuth app (optional, for auth)
 
 ### 1. Clone & Configure
 
 ```bash
 cp .env.example .env
-# Edit .env with your API keys
+# Set GOOGLE_API_KEY in .env. The sample Qdrant collection is for local development only.
+# Production must use the independently confirmed collection for its current migration phase.
 ```
 
 ### 2. Start Services
@@ -68,6 +69,12 @@ Services:
 - **Qdrant**: http://localhost:6333
 
 ### 3. Local Development (without Docker)
+
+The backend loads the repository-root `.env` used above and also accepts
+`backend/.env` for existing setups. When both files exist, the root `.env` takes
+precedence; environment variables exported in the shell take precedence over
+both. The sample `QDRANT_COLLECTION` is a local runtime collection and is
+intentionally distinct from the migration target.
 
 ```bash
 # Backend
@@ -127,11 +134,16 @@ Supported languages: **Python, JavaScript/TypeScript, Java, C++, Go, Rust**
 
 ## Configuration
 
-All providers are configurable via environment variables:
+The supported runtime provider settings are Gemini only:
 
 ```bash
-LLM_PROVIDER=openai          # openai | anthropic | gemini | deepseek | ollama
-EMBEDDING_PROVIDER=openai    # openai | bge | nomic | voyage
+LLM_PROVIDER=gemini
+LLM_MODEL=gemini-3.5-flash-lite
+EMBEDDING_PROVIDER=gemini
+EMBEDDING_MODEL=gemini-embedding-001
+VECTOR_DIMENSION=3072
+QDRANT_COLLECTION=codepilot_gemini_runtime_3072
+# Set GOOGLE_API_KEY locally; never commit its value.
 LANGSMITH_TRACING=true       # Enable LangSmith observability
 ```
 

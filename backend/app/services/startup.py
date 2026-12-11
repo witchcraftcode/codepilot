@@ -33,7 +33,7 @@ async def check_redis_connection() -> None:
 
 
 async def check_qdrant_connection() -> None:
-    """Verify the configured Qdrant collection with one bounded async request."""
+    """Verify Qdrant is reachable without requiring collection initialization."""
     logger.debug("Checking Qdrant connection")
     from qdrant_client import AsyncQdrantClient
 
@@ -45,8 +45,7 @@ async def check_qdrant_connection() -> None:
         check_compatibility=False,
     )
     try:
-        # Do not enumerate every collection; readiness requires this collection.
-        await client.get_collection(collection_name=settings.qdrant_collection)
+        await client.get_collections()
     except asyncio.CancelledError:
         logger.info("startup.check_cancelled dependency=qdrant")
         raise

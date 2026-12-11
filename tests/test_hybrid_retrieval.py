@@ -1,7 +1,12 @@
 import time
 import pytest
 
-from app.services.hybrid_retrieval import BM25Okapi, CrossEncoderReranker, HybridRetrievalService
+from app.services.hybrid_retrieval import (
+    BM25Okapi,
+    CrossEncoderReranker,
+    HybridRetrievalService,
+    KeywordRetriever,
+)
 
 
 def test_bm25_basic_ranking():
@@ -15,6 +20,35 @@ def test_bm25_basic_ranking():
     top = bm.get_top_n("add function", n=2)
     # top result should be doc 0 (add)
     assert top[0][0] == 0
+
+
+@pytest.mark.asyncio
+async def test_keyword_retrieval_keeps_using_shared_embedding_record_text():
+    class Row:
+        _mapping = {
+            "id": "chunk-id",
+            "content_preview": "def add(a, b): return a + b",
+            "file_path": "math.py",
+            "language": "python",
+            "symbol_name": "add",
+            "chunk_type": "function",
+            "content_hash": "chunk-hash",
+            "metadata": {},
+        }
+
+    class Result:
+        def all(self):
+            return [Row()]
+
+    class DB:
+        async def execute(self, _query):
+            return Result()
+
+    results, _latency = await KeywordRetriever(DB()).retrieve(
+        repository_id="repo-id", query="add numbers", top_n=1
+    )
+    assert results[0]["content"] == "def add(a, b): return a + b"
+    assert results[0]["content_hash"] == "chunk-hash"
 
 
 def test_reranker_combines_scores():
