@@ -1,7 +1,8 @@
 """Specialized review agents."""
 
 from agents.base import BaseAgent
-from agents.planner import plan_agents
+from agents.planner import REVIEW_TYPE_AGENTS, plan_agents
+from agents.structured_output import StructuredOutputError, normalize_json_object
 from app.services.observability import measured_llm_ainvoke
 
 
@@ -103,32 +104,49 @@ class PlannerAgent(BaseAgent):
 
             messages = [SystemMessage(content=self.get_system_prompt()), HumanMessage(content=prompt)]
 
+            fallback_used = False
             try:
                 resp, _, _, _ = await measured_llm_ainvoke(llm, messages, operation="agent.planner")
-                text = getattr(resp, "content", str(resp))
-                # attempt to extract JSON block
-                if "```json" in text:
-                    text = text.split("```json")[1].split("```")[0]
-                elif "```" in text and text.strip().startswith("{"):
-                    # in case of fenced json
-                    text = text.split("```")[1].split("```")[0]
-                plan = json.loads(text)
-            except Exception as exc:  # pragma: no cover - LLM failures
-                logger.exception("Planner LLM failed to produce structured plan: %s", exc)
+                plan = normalize_json_object(resp, source="planner output")
+                allowed = {
+                    agent
+                    for agents in REVIEW_TYPE_AGENTS.values()
+                    for agent in agents
+                } | {"summary"}
+                agents = plan.get("agents")
+                if not isinstance(agents, list) or not agents:
+                    raise StructuredOutputError("planner output requires a non-empty agents list")
+                if not isinstance(plan.get("summary"), str) or not plan["summary"].strip():
+                    raise StructuredOutputError("planner output requires a non-empty summary string")
+                for index, agent in enumerate(agents):
+                    if not isinstance(agent, dict):
+                        raise StructuredOutputError(f"planner agent at index {index} must be an object")
+                    name = agent.get("name")
+                    if not isinstance(name, str) or name not in allowed:
+                        raise StructuredOutputError(f"planner agent at index {index} has an unsupported name")
+                    if "params" in agent and not isinstance(agent["params"], dict):
+                        raise StructuredOutputError(f"planner agent at index {index} params must be an object")
+                    if "priority" in agent and (
+                        not isinstance(agent["priority"], int) or isinstance(agent["priority"], bool)
+                    ):
+                        raise StructuredOutputError(f"planner agent at index {index} priority must be an integer")
+            except Exception as exc:  # LLM or structured output failure; fallback is explicit.
+                fallback_used = True
+                logger.warning(
+                    "planner output failed validation (%s); using rule-based fallback",
+                    exc,
+                )
                 # fallback to rule-based planner
                 agents = plan_agents(state.get("review_type", "full"), state.get("focus_areas"))
                 plan = {"agents": [{"name": a, "priority": 5, "reason": "fallback"} for a in agents], "summary": "fallback"}
 
             # Validate and normalize plan
-            allowed = set(plan_agents().copy()) | {"summary"}
             cleaned_agents = []
             for a in plan.get("agents", []):
                 name = a.get("name")
-                if not name or name not in allowed:
-                    continue
                 cleaned_agents.append({
                     "name": name,
-                    "priority": int(a.get("priority", 5)),
+                    "priority": a.get("priority", 5),
                     "reason": a.get("reason", ""),
                     "params": a.get("params", {}),
                 })
@@ -138,9 +156,21 @@ class PlannerAgent(BaseAgent):
             agent_names = [c["name"] for c in cleaned_agents]
 
             duration_ms = int((time.time() - start) * 1000)
-            logger.info("planner: planned agents=%s duration_ms=%d", agent_names, duration_ms)
+            if fallback_used:
+                logger.warning(
+                    "planner: rule-based fallback agents=%s duration_ms=%d",
+                    agent_names,
+                    duration_ms,
+                )
+            else:
+                logger.info("planner: planned agents=%s duration_ms=%d", agent_names, duration_ms)
 
-            return {"agents": cleaned_agents, "summary": plan.get("summary", ""), "duration_ms": duration_ms}
+            return {
+                "agents": cleaned_agents,
+                "summary": plan.get("summary", ""),
+                "duration_ms": duration_ms,
+                "fallback_used": fallback_used,
+            }
 
 
 class RepositoryAgent(BaseAgent):
@@ -1311,14 +1341,22 @@ Respond with JSON:
         ]
 
         response, _, _, _ = await measured_llm_ainvoke(self._llm, messages, operation="agent.summary")
-        import json
-
         try:
-            content = response.content
-            if "```json" in content:
-                content = content.split("```json")[1].split("```")[0]
-            parsed = json.loads(content.strip())
-        except (json.JSONDecodeError, IndexError):
+            parsed = normalize_json_object(response, source="summary output")
+            issues = []
+            score = parsed.get("overall_score")
+            if not isinstance(score, int) or isinstance(score, bool) or not 0 <= score <= 100:
+                issues.append("overall_score must be an integer from 0 to 100")
+            summary_text = parsed.get("executive_summary") or parsed.get("summary")
+            if not isinstance(summary_text, str) or not summary_text.strip():
+                issues.append("summary or executive_summary must be a non-empty string")
+            for field in ("top_issues", "priority_fixes", "roadmap"):
+                if not isinstance(parsed.get(field), list):
+                    issues.append(f"{field} must be a list")
+            if issues:
+                raise StructuredOutputError("summary output is incomplete: " + "; ".join(issues))
+        except StructuredOutputError as exc:
+            logger.warning("summary output failed validation (%s); using deterministic fallback", exc)
             parsed = self._fallback_summary(agent_results)
 
         parsed = self._normalize_summary(parsed, agent_results)

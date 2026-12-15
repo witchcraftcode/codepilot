@@ -1,8 +1,13 @@
 import asyncio
+import json
+from types import SimpleNamespace
+
 import pytest
 
 from graph.workflow import ReviewWorkflow
 from graph.state import ReviewState
+from agents import base as base_module
+from agents import specialized as specialized_module
 
 
 def test_planner_dynamic_routing(monkeypatch):
@@ -202,3 +207,111 @@ def test_full_review_workflow_progress(monkeypatch):
         assert result["documentation_result"]["agent_name"] == "documentation"
 
     asyncio.run(_run())
+
+
+@pytest.mark.asyncio
+async def test_repository_review_workflow_normalizes_mocked_gemini_responses(monkeypatch):
+    plan = {
+        "agents": [
+            {"name": "repository", "priority": 100, "reason": "Review repository", "params": {}},
+            {"name": "summary", "priority": 10, "reason": "Summarize", "params": {}},
+        ],
+        "summary": "Run repository analysis",
+    }
+    repository_analysis = {
+        "score": 86,
+        "summary": "Repository structure is healthy",
+        "findings": [],
+    }
+    summary = {
+        "overall_score": 86,
+        "summary": "Repository review completed",
+        "top_issues": [],
+        "priority_fixes": [],
+        "roadmap": [],
+    }
+
+    class MockGemini:
+        def __init__(self):
+            self.responses = [
+                SimpleNamespace(content=[{"type": "text", "text": json.dumps(plan)}]),
+                SimpleNamespace(
+                    content=[
+                        '{"score": 86, "summary": ',
+                        '"Repository structure is healthy", "findings": []}',
+                    ]
+                ),
+                summary,
+            ]
+
+        async def ainvoke(self, _messages):
+            return self.responses.pop(0)
+
+    llm = MockGemini()
+    monkeypatch.setattr("app.services.llm_factory.get_llm", lambda **_kwargs: llm)
+    monkeypatch.setattr(base_module, "get_llm", lambda **_kwargs: llm)
+    monkeypatch.setattr(specialized_module.RepositoryAgent, "retrieve_context", lambda *_args: _empty_context())
+
+    result = await ReviewWorkflow().run(
+        {
+            "repository_id": "repo-gemini-test",
+            "review_id": "review-gemini-test",
+            "review_type": "full",
+            "user_request": "Review repository health",
+            "focus_areas": [],
+            "pr_mode": False,
+            "agents_to_run": [],
+            "execution_plan": "",
+            "repo_metadata": {},
+            "retrieved_context": [],
+            "repository_result": None,
+            "architecture_result": None,
+            "security_result": None,
+            "performance_result": None,
+            "testing_result": None,
+            "documentation_result": None,
+            "style_result": None,
+            "dependency_result": None,
+            "overall_score": None,
+            "summary": None,
+            "top_issues": [],
+            "priority_fixes": [],
+            "roadmap": [],
+            "total_tokens": 0,
+            "messages": [],
+            "errors": [],
+            "progress_updates": [],
+        }
+    )
+
+    assert result["agents_to_run"] == ["repository", "summary"]
+    assert result["repository_result"]["score"] == 86
+    assert result["repository_result"]["summary"] == repository_analysis["summary"]
+    assert result["overall_score"] == 86
+    assert result["summary"] == summary["summary"]
+
+
+@pytest.mark.asyncio
+async def test_planner_marks_malformed_gemini_output_as_rule_based_fallback(
+    monkeypatch, caplog
+):
+    async def measured_invalid_output(*_args, **_kwargs):
+        return SimpleNamespace(content=[{"type": "text", "text": "not JSON"}]), 0, 0, 0.0
+
+    monkeypatch.setattr("app.services.llm_factory.get_llm", lambda **_kwargs: object())
+    monkeypatch.setattr(specialized_module, "measured_llm_ainvoke", measured_invalid_output)
+
+    plan = await specialized_module.PlannerAgent().plan({"review_type": "security"})
+
+    assert plan["fallback_used"] is True
+    assert [agent["name"] for agent in plan["agents"]] == [
+        "repository",
+        "security",
+        "dependencies",
+        "summary",
+    ]
+    assert "using rule-based fallback" in caplog.text
+
+
+async def _empty_context():
+    return []

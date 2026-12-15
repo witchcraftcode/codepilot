@@ -42,6 +42,32 @@ async def test_agent_rejects_empty_or_malformed_model_output(agent):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content",
+    [
+        [{"type": "text", "text": '{"score": 81, "summary": "List response", "findings": []}'}],
+        {"score": 82, "summary": "Parsed response", "findings": []},
+    ],
+)
+async def test_agent_accepts_gemini_content_blocks_and_parsed_objects(agent, content):
+    agent._llm = FakeLLM(content)
+
+    result = await agent.run({"repository_id": "repo", "repo_metadata": {}})
+
+    assert result["score"] in {81, 82}
+    assert result["summary"] in {"List response", "Parsed response"}
+    assert result["findings"] == []
+
+
+@pytest.mark.asyncio
+async def test_agent_reports_incomplete_findings_shape(agent):
+    agent._llm = FakeLLM('{"score": 81, "summary": "Reviewed", "findings": ["bad"]}')
+
+    with pytest.raises(RuntimeError, match="each finding must be an object"):
+        await agent.run({"repository_id": "repo", "repo_metadata": {}})
+
+
+@pytest.mark.asyncio
 async def test_agent_does_not_replace_llm_initialization_failure_with_dummy(agent, monkeypatch):
     def fail_provider_init():
         raise RuntimeError("provider unavailable")

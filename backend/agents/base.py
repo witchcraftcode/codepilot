@@ -1,6 +1,5 @@
 """Base agent class with RAG retrieval and structured output."""
 
-import json
 import time
 import uuid
 from abc import ABC, abstractmethod
@@ -19,6 +18,7 @@ except Exception:
 
 from app.services.llm_factory import get_llm
 from app.services.observability import extract_token_usage, measured_llm_ainvoke
+from agents.structured_output import StructuredOutputError, normalize_json_object
 from graph.state import AgentFinding, AgentResult, ReviewState
 from vectorstore.qdrant_store import VectorStore
 
@@ -129,25 +129,24 @@ Respond with JSON only:
         duration_ms = int((time.time() - start) * 1000)
 
         try:
-            content = str(response.content)
-            if "```json" in content:
-                content = content.split("```json")[1].split("```")[0]
-            elif "```" in content:
-                content = content.split("```")[1].split("```")[0]
-            parsed = json.loads(content.strip())
-        except (json.JSONDecodeError, IndexError, AttributeError):
-            raise RuntimeError(f"{self.name} agent returned invalid analysis JSON") from None
+            parsed = normalize_json_object(response, source=f"{self.name} agent analysis")
+        except StructuredOutputError as exc:
+            raise RuntimeError(f"{self.name} agent returned invalid analysis JSON: {exc}") from None
 
-        if (
-            not isinstance(parsed, dict)
-            or not isinstance(parsed.get("score"), int)
-            or isinstance(parsed.get("score"), bool)
-            or not 0 <= parsed["score"] <= 100
-            or not isinstance(parsed.get("summary"), str)
-            or not parsed["summary"].strip()
-            or not isinstance(parsed.get("findings"), list)
-        ):
-            raise RuntimeError(f"{self.name} agent returned incomplete analysis")
+        invalid_fields = []
+        score = parsed.get("score")
+        if not isinstance(score, int) or isinstance(score, bool) or not 0 <= score <= 100:
+            invalid_fields.append("score must be an integer from 0 to 100")
+        if not isinstance(parsed.get("summary"), str) or not parsed["summary"].strip():
+            invalid_fields.append("summary must be a non-empty string")
+        if not isinstance(parsed.get("findings"), list):
+            invalid_fields.append("findings must be a list")
+        elif any(not isinstance(finding, dict) for finding in parsed["findings"]):
+            invalid_fields.append("each finding must be an object")
+        if invalid_fields:
+            raise RuntimeError(
+                f"{self.name} agent returned incomplete analysis: " + "; ".join(invalid_fields)
+            )
 
         findings: list[AgentFinding] = []
         for f in parsed.get("findings", []):
@@ -164,7 +163,8 @@ Respond with JSON only:
                 )
             )
 
-        tokens_used = observed_tokens or extract_token_usage(response) or len(str(response.content)) // 4
+        response_content = getattr(response, "content", response)
+        tokens_used = observed_tokens or extract_token_usage(response) or len(str(response_content)) // 4
 
         return AgentResult(
             agent_name=self.name,
